@@ -35,7 +35,7 @@ import cnoid.Body
 from cnoid.IRSLCoords import coordinates
 import irsl_choreonoid.cnoid_util as iu
 import irsl_choreonoid.robot_util as ru
-from .cnoid_ros_util import parseURLROS
+from irsl_choreonoid_ros.cnoid_ros2_util import parseURLROS
 #from irsl_choreonoid_ros.cnoid_ros_util import parseURLROS
 if iu.isInChoreonoid():
     ## in base
@@ -381,7 +381,7 @@ class JointInterface(object):
             else:
                 name = group['name']
             if ('type' in group) and (group['type'] == 'action'):
-                jg = JointGroupAction(group, name, self.jointRobot)
+                jg = JointGroupAction(self, group, name, self.jointRobot)
             elif ('type' in group) and (group['type'] == 'combined'):
                 jg = JointGroupCombined(group, name, self.jointRobot)
                 jg.setGroups(self.joint_groups)
@@ -585,7 +585,8 @@ class JointInterface(object):
         pass
 
 class JointGroupBase(object):
-    def __init__(self, name, robot=None):
+    def __init__(self, node, name, robot=None):
+        self._node = node
         self._robot = robot
         self._group_name = name
 
@@ -640,8 +641,8 @@ class JointGroupBase(object):
         pass
 
 class JointGroupTopic(JointGroupBase):
-    def __init__(self, group, name, robot=None):
-        super().__init__(name, robot)
+    def __init__(self, node, group, name, robot=None):
+        super().__init__(node, name, robot)
 
         self.pub = TODO_FIX_ROS1_ROSPY.Publisher(group['topic'], JointTrajectory, queue_size=1)
 
@@ -698,12 +699,13 @@ class JointGroupTopic(JointGroupBase):
             TODO_FIX_ROS1_ROSPY.sleep(0.01)
 
 class JointGroupAction(JointGroupBase):
-    def __init__(self, group, name, robot=None):
-        super().__init__(name, robot)
+    def __init__(self, node, group, name, robot=None):
+        super().__init__(node, name, robot)
         self.setJointNames(group['joint_names'])
         ##
-        ## self._client = actionlib.SimpleActionClient(group['topic'],  FollowJointTrajectoryAction)
-        self._client = ActionClient(self, FollowJointTrajectory, group['topic'])
+        self._client = ActionClient(self._node, FollowJointTrajectory, group['topic'])
+        self._goal_handle = None
+        self._result_future = None
 
     @property
     def connected(self):  ## override
@@ -718,11 +720,12 @@ class JointGroupAction(JointGroupBase):
 
         point = JointTrajectoryPoint()
         point.positions = [j.q for j in self.joints]
-        point.time_from_start = Duration(tm).to_msg()
+        point.time_from_start = Duration(seconds=tm).to_msg()
         _traj.points.append(point)
 
-        _goal = FollowJointTrajectoryGoal(trajectory=_traj, goal_time_tolerance=builtin_Time(nanosec=1000*1000))
-        self._client.send_goal(_goal)
+        _goal = FollowJointTrajectory.Goal(trajectory=_traj, goal_time_tolerance=builtin_Duration(nanosec=1000*1000))
+        future = self._client.send_goal_async(_goal)
+        future.add_done_callback(self._goal_response_callback)
 
     def sendAnglesSequence(self, vec_list, tm_list):  ## override
         header_ = std_msgs_header(stamp=builtin_Time())
@@ -732,32 +735,39 @@ class JointGroupAction(JointGroupBase):
             point = JointTrajectoryPoint()
             point.positions = vec
             time_ += tm
-            point.time_from_start = Duration(tm).to_msg()
+            point.time_from_start = Duration(seconds=tm).to_msg()
             _traj.points.append(point)
-        _goal = FollowJointTrajectoryGoal(trajectory=_traj, goal_time_tolerance=builtin_Time(nanosec=1000*1000))
-        self._client.send_goal(_goal)
+        _goal = FollowJointTrajectory.Goal(trajectory=_traj, goal_time_tolerance=builtin_Duration(nanosec=1000*1000))
+        future = self._client.send_goal_async(_goal)
+        future.add_done_callback(self._goal_response_callback)
+
+    def _goal_response_callback(self, future):
+        self._goal_handle = future.result()
+        if not self._goal_handle.accepted:
+            self.get_logger().info("JointGroupAction goal rejected")
+            return
+        self._result_future = self._goal_handle.get_result_async()
 
     def isFinished(self):  ## override
-        ## TODO update for ROS2
         return self._client.simple_state != actionlib.SimpleGoalState.ACTIVE
 
     def waitUntilFinish(self, timeout=None):  ## override
-        ## TODO update for ROS2
+        if self._result_future is None:
+            return False
         if timeout is None:
-            timeout = TODO_FIX_ROS1_ROSPY.Duration(1000000000.0)
+            timeout = 1000000000.0
         else:
             if timeout <= 0.0:
                 timeout = 0.001
-            timeout = TODO_FIX_ROS1_ROSPY.Duration(timeout)
-        self._client.wait_for_result(timeout)
+        return rclpy.spin_until_future_complete(self._node, self._result_future, timeout_sec = timeout)
 
     def cancel(self):
-        ## TODO update for ROS2
-        self._client.cancel_all_goals()
+        if self._goal_handle is not None:
+            self._goal_handle.cancel_goal_async()
 
 class JointGroupCombined(JointGroupBase):
-    def __init__(self, group, name, robot=None):
-        super().__init__(name, robot)
+    def __init__(self, node, group, name, robot=None):
+        super().__init__(node, name, robot)
         self.group_names = group['groups']
 
     def setGroups(self, dict_group):
@@ -1281,7 +1291,7 @@ class JointTrajectoryStateCallback(JointTrajectoryState):
 #
 # RobotInterface
 #
-class RobotInterface(Node, JointInterface, DeviceInterface, MobileBaseInterface):
+class RobotInterface(Node, JointInterface, DeviceInterface):
     """Interface for controllring robot (inheriting classes JointInterface, DeviceInterface and MobileBaseInterface)
 
     At a instance of this interface, all methods in JointInterface, DeviceInterface and MobileBaseInterface can be used.
@@ -1355,6 +1365,10 @@ class RobotInterface(Node, JointInterface, DeviceInterface, MobileBaseInterface)
         if not rclpy.ok():
             rclpy.init()##
         Node.__init__(self, node_name)
+        ## load config
+        with open(parseURLROS(file_name)) as f:
+            self.info = yaml.safe_load(f)
+        self.__load_robot()
         ## Interface(ROS) setup
         JointInterface.__init__(self, self.info)
         # DeviceInterface.__init__(self, self.info)
