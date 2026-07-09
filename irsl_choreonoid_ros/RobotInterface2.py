@@ -723,6 +723,7 @@ class JointGroupAction(JointGroupBase):
         ## self._client = actionlib.SimpleActionClient(group['topic'],  FollowJointTrajectoryAction)
         self._client = ActionClient(self._node, FollowJointTrajectory, group['topic'])
         self.sent_goals = {}
+        self._get_result_future = None
     @property
     def connected(self):  ## override
         return self._client.wait_for_server(1.0)
@@ -731,9 +732,9 @@ class JointGroupAction(JointGroupBase):
         pass
 
     def goal_response_callback(self, future):
-        print('goal_response_callback: ', future)
+        #print('goal_response_callback: ', future)
         goal_handle = future.result()
-        print('goal_handle :', goal_handle)
+        #print('goal_handle :', goal_handle)
         if not goal_handle.accepted:
             self.get_logger().info('Goal rejected :(')
             return
@@ -744,7 +745,7 @@ class JointGroupAction(JointGroupBase):
         self._get_result_future.add_done_callback(self.get_result_callback)
 
     def get_result_callback(self, future):
-        print('goal_result_callback: ', future)
+        #print('goal_result_callback: ', future)
         result = future.result().result
         status = future.result().status
         if status == GoalStatus.STATUS_SUCCEEDED:
@@ -754,7 +755,7 @@ class JointGroupAction(JointGroupBase):
         ## TODO: remove future._send_goal_future from self.sent_goals
 
     def _sendGoal(self, goal):
-        print(goal)
+        #print(goal)
         tm = self._node.get_clock().now()
         self._send_goal_future = self._client.send_goal_async(goal, feedback_callback=self.feedback_callback)
         self._send_goal_future._msg = goal
@@ -785,24 +786,25 @@ class JointGroupAction(JointGroupBase):
             point = JointTrajectoryPoint()
             point.positions = vec
             time_ += tm
-            point.time_from_start = Duration(seconds=tm).to_msg()
+            point.time_from_start = Duration(seconds=time_).to_msg()
             _traj.points.append(point)
         _goal = FollowJointTrajectory.Goal(trajectory=_traj, goal_time_tolerance=builtin_Duration(nanosec=1000*1000))
         self._sendGoal(_goal)
 
     def isFinished(self):  ## override
-        ## TODO update for ROS2
-        return self._client.simple_state != actionlib.SimpleGoalState.ACTIVE
+        if self._get_result_future is None:
+            return False
+        return self._get_result_future.done()
 
     def waitUntilFinish(self, timeout=None):  ## override
-        ## TODO update for ROS2
+        if self._get_result_future is None:
+            return False
         if timeout is None:
-            timeout = TODO_FIX_ROS1_ROSPY.Duration(1000000000.0)
+            timeout = 1000000000.0
         else:
             if timeout <= 0.0:
                 timeout = 0.001
-            timeout = TODO_FIX_ROS1_ROSPY.Duration(timeout)
-        self._client.wait_for_result(timeout)
+        return rclpy.spin_until_future_complete(self._node, self._get_result_future, timeout_sec = timeout)
 
     def cancel(self):
         ## TODO update for ROS2
